@@ -27,6 +27,10 @@ func ListenUnix(name string) (net.Listener, func(), error) {
 		return nil, nil, err
 	}
 
+	// Close would otherwise unlink path unconditionally, defeating the
+	// inode check below.
+	l.(*net.UnixListener).SetUnlinkOnClose(false)
+
 	ino := socketIno(path)
 	cleanup := func() {
 		l.Close()
