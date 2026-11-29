@@ -5,8 +5,10 @@ package p9srv
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
+	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -41,19 +43,28 @@ func Post(name string) (io.ReadWriteCloser, func(), error) {
 	// the destination fd.
 	unix.CloseOnExec(fds[0])
 	unix.CloseOnExec(fds[1])
-	parent := os.NewFile(uintptr(fds[0]), "p9srv-parent")
+	parentFile := os.NewFile(uintptr(fds[0]), "p9srv-parent")
 	child := os.NewFile(uintptr(fds[1]), "p9srv-child")
 
 	cmd := exec.Command("9pserve", "unix!"+path)
 	cmd.Stdin = child
 	cmd.Stdout = child
 	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		parent.Close()
+		parentFile.Close()
 		child.Close()
 		return nil, nil, fmt.Errorf("9pserve: %w", err)
 	}
 	child.Close() // parent holds the only remaining reference to its end
+
+	parent, err := net.FileConn(parentFile)
+	parentFile.Close()
+	if err != nil {
+		cmd.Process.Kill() //nolint:errcheck
+		cmd.Wait()         //nolint:errcheck
+		return nil, nil, fmt.Errorf("fileconn: %w", err)
+	}
 
 	// Block until 9pserve creates the socket so callers can connect
 	// immediately after Post returns.
@@ -74,7 +85,7 @@ func Post(name string) (io.ReadWriteCloser, func(), error) {
 		if ino != 0 && socketIno(path) == ino {
 			os.Remove(path)
 		}
-		parent.Close() // 9pserve gets EOF on stdin and exits
+		parent.Close() // 9pserve gets EOF on its pipe end and exits
 		cmd.Wait()     //nolint:errcheck
 	}
 	return parent, cleanup, nil
